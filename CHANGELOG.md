@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.2](https://github.com/AdamCaviness/prompt-marks/compare/v0.5.1...v0.5.2) (2027-01-01)
+
+
+### Bug Fixes
+
+* jump to prompts across compacted and resumed Claude Code sessions ([#19](https://github.com/AdamCaviness/prompt-marks/issues/19)) ([40f4939](https://github.com/AdamCaviness/prompt-marks/commit/40f493963a7ac6a45f057abba4a2fff9d9e7d4ed))
+
 ## [0.5.1](https://github.com/AdamCaviness/prompt-marks/compare/v0.5.0...v0.5.1) (2027-01-01)
 
 
