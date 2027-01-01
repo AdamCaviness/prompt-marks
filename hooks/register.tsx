@@ -1,8 +1,9 @@
 import type { EngineInterface, Register } from 'claude-code'
 
 import { ACCENTS, blend, resolveAccent } from './color'
+import { type History, readTranscript } from './history'
 import { createViewport, type EndPress, KEY_REPEAT_MS, pressAtEnd, type Visible } from './navigation'
-import { commandLine, createOrder } from './order'
+import { commandLine, createOrder, isSummary } from './order'
 
 const DEFAULT_TINT_STRENGTH = 22
 // Assumed terminal backgrounds for the theme family; the tint is mixed over these.
@@ -34,7 +35,9 @@ let pointer = blend('#ffffff', accent, POINTER_LIGHTNESS)
 
 // Prompt message ids in transcript order, and where they sit relative to the viewport.
 const order = createOrder()
-const viewport = createViewport(() => order.ids)
+const viewport = createViewport(() => order.ids, order.newestPrompt)
+let older: History = new Map()
+let scrolledBack: boolean | undefined
 // Jumps run one at a time, so a second key press sees where the first one left the viewport.
 let pending: Promise<void> = Promise.resolve()
 // When the last key press came, and the last one that found no prompt past an end after a pause.
@@ -49,6 +52,8 @@ function reset() {
   session++
   order.reset()
   viewport.reset()
+  older.clear()
+  scrolledBack = undefined
   endPress = null
   lastPressAt = Number.NEGATIVE_INFINITY
   pending = Promise.resolve()
@@ -86,6 +91,19 @@ function track($: EngineInterface, id: string, text: string, onScreen: Visible |
   viewport.report(id, onScreen)
 }
 
+async function olderHistory($: EngineInterface): Promise<History> {
+  // Use only the engine's path for this session. Never follow paths in a message.
+  type WithInfo = typeof $.session & { info: () => Promise<{ transcriptPath: string }> }
+  const { transcriptPath: path } = await ($.session as WithInfo).info()
+  if (!path) return new Map()
+  const { size } = await $.fs.stat(path)
+  return readTranscript(size, async (offset, length) => {
+    const range = { as: 'text' as const, offset, length }
+    const data = await $.fs.read(path, range)
+    return typeof data === 'string' ? data : ''
+  })
+}
+
 // A long reply can fill the render window on its own. The first key press can still
 // address prompts by their stored ids. Read once per session, only if navigation is used.
 async function readHistory($: EngineInterface) {
@@ -95,14 +113,65 @@ async function readHistory($: EngineInterface) {
   const range = { last: HISTORY_LIMIT, as: undefined }
   const rows = await $.session.messages(range).catch(() => undefined)
   if (current !== session || !rows || 'deny' in rows) return
-  order.index(rows)
+  if (rows.length === HISTORY_LIMIT || rows.some(row => row.role === 'user' && isSummary(row.text))) {
+    const history = await olderHistory($).catch(() => undefined)
+    if (current !== session) return
+    if (history) older = history
+  }
+  order.index(rows, older.keys())
+}
+
+const MISSING = 'nothing drawn under that requestId'
+const PAGE_WAIT_MS = 45
+const PAGE_TIMEOUT_MS = 2500
+
+// A missing prompt may just be behind the loaded part of a resumed conversation.
+// Find the earliest of its replies or tool calls Claude can scroll to, let that
+// scroll load another batch, then retry the original prompt. Never land on a reply.
+async function reveal($: EngineInterface, id: string, current: number) {
+  const scroll = (requestId: string) => $.ui.scroll({ to: { requestId }, block: 'start' })
+  let result = await scroll(id)
+  const anchors = older.get(id)
+  if (!anchors?.length) return result
+
+  const deadline = Date.now() + PAGE_TIMEOUT_MS
+  let edge = anchors.length
+  let stalls = 0
+  while (result.deny === MISSING && current === session && Date.now() < deadline) {
+    // Loaded rows form a suffix. Every successful probe also scrolls the transcript.
+    let low = 0
+    let high = Math.min(edge + 1, anchors.length)
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2)
+      const step = await scroll(anchors[mid]!)
+      if (current !== session || (step.deny && step.deny !== MISSING)) return step
+      if (step.deny) low = mid + 1
+      else high = mid
+    }
+    stalls = low >= edge ? stalls + 1 : 0
+    if (stalls > 3) break
+    // Revisit the loaded edge if one frame did not bring in the next batch.
+    edge = Math.min(edge, low)
+    await $.clock.sleep(PAGE_WAIT_MS)
+    if (current !== session) return result
+    result = await scroll(id)
+  }
+  return result
+}
+
+// A target near the bottom can be in view already. Give the press a visible
+// result without adding rows to the transcript or showing prompt text.
+function position($: EngineInterface, message: string) {
+  if (scrolledBack === undefined) return
+  const options = { place: 'bar', key: 'jump', timeoutMs: 1800 } as const
+  $.ui.toast(message, options)
 }
 
 async function jump($: EngineInterface, direction: -1 | 1, at: number, sincePress: number) {
   const current = session
   if (!historyRead) await readHistory($)
   if (current !== session) return
-  const pick = () => viewport.pick(direction, sincePress < KEY_REPEAT_MS)
+  const pick = () => viewport.pick(direction, sincePress < KEY_REPEAT_MS, scrolledBack === false)
   let target = pick()
   if (target === -1 && direction === -1) {
     const known = order.ids.length
@@ -115,11 +184,14 @@ async function jump($: EngineInterface, direction: -1 | 1, at: number, sincePres
     const end = pressAtEnd(endPress, direction, at, sincePress)
     endPress = end.last
     if (end.wrap && order.ids.length > 0) target = direction === -1 ? order.ids.length - 1 : 0
+    else if (sincePress >= KEY_REPEAT_MS) {
+      position($, !order.ids.length ? 'No prompts in this session' : direction === -1 ? 'First prompt' : 'Last prompt')
+    }
   }
   while (target !== -1) {
     const id = order.ids[target]!
     const since = viewport.mark()
-    const result = await $.ui.scroll({ to: { requestId: id }, block: 'start' })
+    const result = await reveal($, id, current)
     if (current !== session) return
     // A render can identify a notification while the scroll is in flight.
     if (!order.has(id)) {
@@ -128,14 +200,19 @@ async function jump($: EngineInterface, direction: -1 | 1, at: number, sincePres
     }
     if (!result.deny) {
       viewport.landed(id, since)
+      position($, `Prompt ${order.ids.indexOf(id) + 1} of ${order.ids.length}`)
       return
     }
     // A refused move says nothing about the other prompts. Retry only for a missing row.
-    if (result.deny !== 'nothing drawn under that requestId') {
+    if (result.deny !== MISSING) {
       if (!fullscreenHintShown && result.deny === 'transcript not scrollable here') {
         fullscreenHintShown = true
         $.ui.log('Run /tui fullscreen to jump between prompts.')
       }
+      return
+    }
+    if (older.has(id)) {
+      position($, 'Claude could not load this prompt. Scroll up to load more history.')
       return
     }
     order.remove(id)
@@ -205,16 +282,15 @@ export const register: Register = (on, options) => {
     on('session.append', { door: 'command' }, async ($, e, next) => {
       const line = COMMAND_ORIGINS.has(e.origin.kind) ? commandLine(textOf(e.message)) : undefined
       if (!e.agentId && line !== undefined) {
-        order.announce(e.uuid, line)
+        order.announce(e.uuid, line, true)
         saveOrderSoon($)
       }
       return next(e)
     }).catch(($, e, next) => (next.called ? undefined : next(e)))
 
     // Enter in the prompt box scrolls the transcript to its end, past rows the engine does not report gone.
-    // Older builds' declarations do not list the slash command a submission runs, hence the `in` check.
     on('prompt.submit', async ($, e, next) => {
-      if (e.origin.kind === 'composer' && !('command' in e && e.command)) viewport.toEnd()
+      if (e.origin.kind === 'composer') viewport.toEnd()
       return next(e)
     }).catch(($, e, next) => (next.called ? undefined : next(e)))
 
@@ -229,6 +305,12 @@ export const register: Register = (on, options) => {
   // Navigation learns the prompts from these rows, so the hook runs when either feature is on.
   if (styling || navigation) on('ui.render', { component: 'UserMessage' }, async ($, e, next) => {
     if (!OWN_ORIGINS.has(e.props.origin.kind)) {
+      // Old transcripts lack author stamps. An indexed prompt is still a
+      // navigation target, but the engine keeps its original presentation.
+      if (e.props.origin.kind === 'unclassified') {
+        if (navigation) viewport.report(e.requestId, e.props.onScreen)
+        return next(e)
+      }
       if (navigation && order.remove(e.requestId)) {
         viewport.forget(e.requestId)
         saveOrderSoon($)
@@ -252,6 +334,11 @@ export const register: Register = (on, options) => {
 
   // Hidden Buttons hold the navigation chords without drawing anything.
   if (navigation) on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    const view = e.props.view
+    if ('isScrolledBack' in view && typeof view.isScrolledBack === 'boolean') {
+      if (scrolledBack && !view.isScrolledBack) viewport.toEnd()
+      scrolledBack = view.isScrolledBack
+    }
     const theirs = await next(e)
     const { Box, Button } = $.ui.resolve(e)
     return (

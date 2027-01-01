@@ -21,6 +21,8 @@ type HistoryRow = { role: string; text: string; uuid?: string; toolResults?: rea
 
 // History has no origin field. Ignore non-prompt user messages, including the output of a command.
 const GENERATED = /^\s*<(?:local-command-(?:stdout|stderr|caveat)|task-notification|teammate-message|system-reminder)(?:\s|>)/
+export const isSummary = (text: string) =>
+  text.startsWith('This session is being continued from a previous conversation that ran out of context.')
 
 export type PromptOrder = {
   /** Prompt message ids, oldest first. */
@@ -31,9 +33,11 @@ export type PromptOrder = {
    */
   queue(text: string, now: number): string[]
   /** Fills in undrawn prompts in the order the session stored them. */
-  index(rows: readonly HistoryRow[]): void
+  index(rows: readonly HistoryRow[], earlier?: Iterable<string>): void
   /** Appends a stored prompt or slash command even if its row is outside the render window. */
-  announce(id: string, text: string): void
+  announce(id: string, text: string, command?: boolean): void
+  /** Starting point for Up at the bottom, before any trailing local commands. */
+  newestPrompt(): number
   /** Records a drawn row; a known, placeholder, preview or removed id changes nothing. */
   add(id: string, text: string, now: number): void
   /** Whether `id` is a prompt in the order. */
@@ -64,6 +68,7 @@ export function createOrder(): PromptOrder {
   const queued: string[] = []
   let recent: { id: string; text: string; at: number }[] = []
   const removed = new Set<string>()
+  const commands = new Set<string>()
   let chunkAt = 0
   let lastAt = Number.NEGATIVE_INFINITY
 
@@ -81,12 +86,22 @@ export function createOrder(): PromptOrder {
       recent = recent.filter(row => !previews.includes(row.id))
       return previews
     },
-    index(rows) {
+    index(rows, earlier) {
       const known = new Set(ids)
       const history = new Set<string>()
+      // The session API knows the placement of commands and live prompts.
+      // Take only the prefix missing from that slice from the saved transcript.
+      if (earlier) {
+        const current = new Set(rows.map(row => row.uuid))
+        for (const id of earlier) {
+          if (current.has(id)) break
+          if (id && !isPlaceholder(id) && !removed.has(id)) history.add(id)
+        }
+      }
       for (const { role, uuid, text, toolResults } of rows) {
         if (role !== 'user' || !uuid || isPlaceholder(uuid) || removed.has(uuid)) continue
-        if (!known.has(uuid) && (toolResults?.length || !text.trim() || GENERATED.test(text))) continue
+        if (!known.has(uuid) && (toolResults?.length || !text.trim() || GENERATED.test(text) || isSummary(text))) continue
+        if (text.trimStart().startsWith('<command-name>')) commands.add(uuid)
         history.add(uuid)
       }
       if (!history.size) return
@@ -96,7 +111,12 @@ export function createOrder(): PromptOrder {
       ids = [...ids.slice(0, first), ...history, ...ids.slice(first).filter(id => !history.has(id))]
       recent = recent.filter(row => !history.has(row.id))
     },
-    announce(id, text) {
+    newestPrompt() {
+      const last = ids.findLastIndex(id => !commands.has(id))
+      return last === -1 ? ids.length - 1 : last
+    },
+    announce(id, text, command = false) {
+      if (command) commands.add(id)
       const waiting = queued.indexOf(normalize(text))
       if (waiting !== -1) queued.splice(waiting, 1)
       if (!isPlaceholder(id) && !removed.has(id) && !ids.includes(id)) ids.push(id)
@@ -129,6 +149,7 @@ export function createOrder(): PromptOrder {
     reset() {
       ids = []
       removed.clear()
+      commands.clear()
       queued.length = 0
       recent = []
       chunkAt = 0

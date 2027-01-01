@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'claude-code/testing'
 
 import { blend, resolveAccent } from '../hooks/color'
+import { readTranscript } from '../hooks/history'
 import { createViewport, DOUBLE_PRESS_MS, KEY_REPEAT_MS, pickTarget, pressAtEnd, type Visible } from '../hooks/navigation'
 import { CHUNK_MS, commandLine, createOrder, PREVIEW_LOOKBACK_MS } from '../hooks/order'
 
@@ -125,6 +126,22 @@ describe('commandLine', () => {
 })
 
 describe('createViewport', () => {
+  test('at the bottom of a short chat, Up steps through prompts that all fit on screen', () => {
+    const viewport = createViewport(() => ['first', 'second', 'third'], () => 2)
+    for (const id of ['first', 'second', 'third']) viewport.report(id, { first: 0, last: 1, of: 2 })
+    expect(viewport.pick(-1, false, true)).toBe(2)
+    viewport.landed('third', viewport.mark())
+    expect(viewport.pick(-1, false, true)).toBe(1)
+    viewport.landed('second', viewport.mark())
+    expect(viewport.pick(-1, false, true)).toBe(0)
+  })
+
+  test('from the foot of a long conversation, Up still reaches the previous offscreen prompt', () => {
+    const viewport = createViewport(() => ['first', 'second', 'third'], () => 2)
+    viewport.report('third', { first: 0, last: 1, of: 2 })
+    expect(viewport.pick(-1, false, true)).toBe(1)
+  })
+
   const ids = ['p1', 'p2', 'p3', 'p4', 'p5', 'p6']
   const whole: Visible = { first: 0, last: 1, of: 2 }
   // A jump as the engine answers it: the scroll resolves, then the revealed prompt is reported on screen.
@@ -221,8 +238,55 @@ describe('createViewport', () => {
   })
 })
 
+describe('compacted history', () => {
+  test('retains only prompt IDs and scroll targets across split and partial records', async () => {
+    const user = (uuid: string) => ({ type: 'user', uuid, message: { content: 'hi' } })
+    const text = [
+      user('old'),
+      { ...user('meta'), isMeta: true },
+      { ...user('summary'), isCompactSummary: true },
+      { ...user('task'), origin: { kind: 'task-notification' } },
+      { ...user('agent'), isSidechain: true },
+      { type: 'user', uuid: 'result', message: { content: [{ type: 'tool_result' }] } },
+      { type: 'assistant', uuid: 'a1', message: { content: [{ type: 'tool_use', id: 'read' }] } },
+      { type: 'assistant', uuid: 'a2', message: { content: [{ type: 'text', text: 'answer' }] } },
+      { ...user('new'), promptSource: 'typed', origin: { kind: 'human' } },
+    ].map(row => JSON.stringify(row)).join('\n') + '\n{"type":'
+    const history = await readTranscript(text.length, async (start, size) => text.slice(start, start + size), 37)
+    expect([...history.keys()]).toEqual(['old', 'new'])
+    expect(history.get('old')).toEqual(['read', 'a2'])
+  })
+})
+
 describe('createOrder', () => {
   const drawn = (order: ReturnType<typeof createOrder>, at: number, ...ids: string[]) => ids.forEach(id => order.add(id, `text of ${id}`, at))
+
+  test('Up from the bottom skips trailing commands and never targets the compaction summary', () => {
+    const order = createOrder()
+    order.index([
+      { role: 'user', uuid: 'summary', text: 'This session is being continued from a previous conversation that ran out of context. Summary' },
+      { role: 'user', uuid: 'question', text: 'Is it working?' },
+      { role: 'user', uuid: 'command', text: '<command-name>/reload-plugins</command-name>' },
+    ])
+    expect(order.ids).toEqual(['question', 'command'])
+    expect(order.newestPrompt()).toBe(0)
+    order.announce('live', 'my latest question')
+    expect(order.newestPrompt()).toBe(2)
+  })
+
+  test('puts the older transcript before the current slice without moving commands', () => {
+    const order = createOrder()
+    const command = { role: 'user', uuid: 'cmd', text: '<command-name>/plugin</command-name>' }
+    order.index([command], ['previous'])
+    expect(order.ids).toEqual(['previous', 'cmd'])
+    order.reset()
+    order.index([
+      { role: 'user', uuid: 'first', text: 'first' },
+      command,
+      { role: 'user', uuid: 'latest', text: 'latest' },
+    ], ['previous', 'first', 'latest'])
+    expect(order.ids).toEqual(['previous', 'first', 'cmd', 'latest'])
+  })
 
   test('can jump before the first render and across gaps in a resumed transcript', () => {
     const order = createOrder()

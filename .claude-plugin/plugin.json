@@ -1,6 +1,6 @@
 {
   "name": "prompt-marks",
-  "displayName": "Prompt Marks",
+  "displayName": "prompt-marks",
   "version": "0.5.1",
   "description": "Marks your prompts in the transcript with a colored bar and tinted row, and jumps between them with Option+Up and Option+Down",
   "author": {
@@ -18,37 +18,37 @@
   "userConfig": {
     "enabled": {
       "type": "boolean",
-      "title": "Prompt Marks: Enabled",
-      "description": "Turns all of Prompt Marks on or off",
+      "title": "prompt-marks: Enabled",
+      "description": "Turns all of prompt-marks on or off",
       "default": true
     },
     "styling": {
       "type": "boolean",
-      "title": "Prompt Marks: Styling",
+      "title": "prompt-marks: Styling",
       "description": "Draws the accent bar, with the ❯ pointer on its first row, and the tinted row behind each prompt",
       "default": true
     },
     "navigation": {
       "type": "boolean",
-      "title": "Prompt Marks: Navigation",
+      "title": "prompt-marks: Navigation",
       "description": "Jumps between prompts with Option or Ctrl plus Up and Down",
       "default": true
     },
     "accent_color": {
       "type": "string",
-      "title": "Prompt Marks: Accent color",
+      "title": "prompt-marks: Accent color",
       "description": "Color of the bar left of each prompt; the row tint is mixed from it. One of Purple, Indigo, Blue, Teal, Green, Olive, Amber, Orange, Red, Pink, Slate, or Custom to use the custom hex color.",
       "default": "Purple"
     },
     "custom_color": {
       "type": "string",
-      "title": "Prompt Marks: Custom color",
+      "title": "prompt-marks: Custom color",
       "description": "Hex color such as #5b2a86, used when Accent color is Custom",
       "default": "#5b2a86"
     },
     "tint_strength": {
       "type": "number",
-      "title": "Prompt Marks: Tint strength",
+      "title": "prompt-marks: Tint strength",
       "description": "Percent of the accent color mixed into the terminal background behind each prompt",
       "default": 22,
       "min": 0,

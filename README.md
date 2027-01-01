@@ -1,11 +1,11 @@
-# Prompt Marks
+# prompt-marks
 
-In a long Claude Code session, your own prompts get buried under pages of output. Prompt Marks puts a colored bar and a tinted background behind every prompt you type, and lets you jump from one prompt to the next with the keyboard.
+In a long Claude Code session, your own prompts get buried under pages of output. prompt-marks puts a colored bar and a tinted background behind every prompt you type, and lets you jump from one prompt to the next with the keyboard.
 
 - Option+Up and Option+Down on macOS, Ctrl+Up and Ctrl+Down on Windows and Linux.
-- Navigation adds no toolbar or extra rows in fullscreen.
+- A brief position indicator in the fullscreen status area confirms each jump, even when all prompts fit on screen.
 
-Needs Claude Code v2.1.287 or later. For jumps in long, resumed sessions, use v2.1.358 or later. Run `/tui fullscreen` to enable [fullscreen rendering](https://code.claude.com/docs/en/fullscreen) so Claude Code can scroll the transcript.
+Needs Claude Code v2.1.287 or later. Use v2.1.358 or later for jumps in long or compacted conversations. Run `/tui fullscreen` to enable [fullscreen rendering](https://code.claude.com/docs/en/fullscreen) so Claude Code can scroll the transcript.
 
 ## Install
 
@@ -19,13 +19,13 @@ It's also in [agentic-marketplace](https://github.com/adamcaviness/agentic-marke
 
 ## Configure
 
-Open `/config` and look for the rows starting with `Prompt Marks:`.
+Open `/config` and look for the rows starting with `prompt-marks:`.
 
 | Option | Default | What it does |
 | :- | :- | :- |
 | `accent_color` | Purple | Bar color: type Purple, Indigo, Blue, Teal, Green, Olive, Amber, Orange, Red, Pink, Slate, or Custom (case doesn't matter). Anything else falls back to Purple. The row tint is mixed from it. |
 | `custom_color` | `#5b2a86` | Hex color used when `accent_color` is Custom. |
-| `enabled` | on | Turns Prompt Marks off entirely. If agentic-toolkit installed it, use this rather than disabling the plugin, since disabling it also disables the toolkit. |
+| `enabled` | on | Turns prompt-marks off entirely. If agentic-toolkit installed it, use this rather than disabling the plugin, since disabling it also disables the toolkit. |
 | `navigation` | on | Jumps between prompts with the keys below. |
 | `styling` | on | Draws the bar, with the ❯ pointer on its first row, and the tinted row behind each prompt. The pointer is the accent lightened toward white. |
 | `tint_strength` | `22` | Percent of the accent mixed into the background behind each prompt. |
@@ -34,7 +34,7 @@ Terminals can't do transparency, so the tint is the accent blended with `#1e1e1e
 
 ## Keys
 
-Mods can't add their own keybinding actions, so Prompt Marks listens on two that already exist: `app:diffFileListUp` and `app:diffFileListDown`. Both Ctrl and Option (Alt) with Up/Down are bound to them by default. While the `/diff` panel is open, the keys scroll its file list as usual.
+Mods can't add their own keybinding actions, so prompt-marks listens on two that already exist: `app:diffFileListUp` and `app:diffFileListDown`. Both Ctrl and Option (Alt) with Up/Down are bound to them by default. While the `/diff` panel is open, the keys scroll its file list as usual.
 
 | Platform | Use | Why |
 | :- | :- | :- |
@@ -55,19 +55,23 @@ You can assign other keys to the same [Claude Code actions](https://code.claude.
 
 ## How jumping finds prompts
 
-On your first jump, Prompt Marks asks Claude Code for up to 4,096 recent messages in the current session. It uses their IDs to reach prompts even when one long answer fills the entire render window. It skips tool results, command output and notifications. It adds new prompts as Claude stores them, ignoring previews in the queue.
+Use the shortcuts in a live conversation or reopen a saved one with `/resume`. Jumps stay within the conversation you have open. On your first jump, prompt-marks asks Claude Code for up to 4,096 recent messages. It adds new prompts as Claude stores them, skipping queue previews, tool results, command output, summaries and notifications.
 
-For older history, or when Claude Code supplies no message IDs, Prompt Marks learns prompts as their rows are drawn. If you reach the oldest known prompt, scrolling up manually can reveal more.
+After compaction, the list Claude gives plugins can start much later than the history you can scroll through. When the list contains a compaction summary or reaches its limit, prompt-marks also indexes the open session's local transcript. If Claude hasn't loaded a prompt yet, the mod scrolls through its replies and tool calls until the original prompt is reachable.
 
-At either end a press does nothing. Pause there, then press the same key twice quickly to wrap to the other end. Holding the key down stops at the end without wrapping.
+If the file is unavailable or the engine lacks message IDs, the mod can learn more prompts as you scroll. It can only jump to rows Claude can display. Older prompts without author information keep Claude's default appearance.
 
-Stored slash commands are jump targets too, including those Claude returns in the resumed history. Claude Code draws these rows itself, so they keep the default gray background.
+At either end, pause and press the same key twice quickly to wrap to the other end. Holding the key down stops at the end without wrapping.
 
-Each jump starts from the topmost prompt on screen. Rapid presses step from the last successful jump while Claude lays out the new rows. After you send a prompt, navigation starts again from the newest one.
+When you start at the bottom with no prompt visible, Up goes to your latest prompt, skipping trailing commands such as `/plugin` and `/reload-plugins`. You can still step through slash commands in Claude's message list. They keep the default gray background.
+
+With prompts on screen, jumps start from the topmost one. When all prompts fit, you can step through them using the position indicator. Rapid presses step from the last successful jump while Claude lays out the new rows.
 
 ## What it hooks
 
-Prompt Marks runs no programs, reads and writes no files, and sends nothing off your machine. It reads the current session through `$.session.messages` when you use navigation. Only prompt IDs are saved in Claude's session state. The mod forgets them on session end, `/clear` or `/resume`. It never changes a setting or a permission decision.
+prompt-marks runs no programs, writes no files and sends nothing off your machine. When you use navigation, it reads `$.session.messages`. For compacted or truncated history it reads up to the last 64 MiB of the current transcript using the path Claude supplies through `$.session.info()`. It skips individual records over 2 MiB. It never follows paths in message text or scans other sessions.
+
+The history index keeps prompt, reply and tool call IDs in memory. Only prompt IDs are saved in Claude's session state across plugin reloads. The mod resets on session end, `/clear` or `/resume`. It never changes a setting or a permission decision.
 
 | Hook | When | What it does |
 | :- | :- | :- |
@@ -77,7 +81,7 @@ Prompt Marks runs no programs, reads and writes no files, and sends nothing off 
 | `session.append` (doors `prompt`, `command` and `queue` only) | A prompt or slash command is stored, or queued behind a running turn | Notes which prompt or command is newest and which rows only preview a queued prompt, then passes the row on unchanged. |
 | `prompt.submit` | You press Enter in the prompt box | Notes that the transcript scrolled to its end, then passes the prompt on unchanged. It never blocks or alters a prompt. |
 | `ui.render` (`UserMessage`) | A prompt row is drawn | Draws your own typed prompts with the accent bar and tint, and records where they are for navigation. Notifications and agent messages keep the default row. |
-| `ui.render` (`AbovePrompt`) | The area above the prompt is drawn | Adds two hidden buttons bound to the navigation keys. If the transcript cannot scroll, the first attempted jump shows a fullscreen hint. |
+| `ui.render` (`AbovePrompt`) | The area above the prompt is drawn | Adds two hidden buttons bound to the navigation keys and detects a return to the bottom. If the transcript cannot scroll, the first attempted jump shows a fullscreen hint. |
 
 ## Develop
 

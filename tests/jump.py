@@ -14,36 +14,74 @@ PLUGIN = Path(__file__).resolve().parents[1]
 SESSION = str(uuid.uuid4())
 
 
-def transcript(project, config):
+def transcript(project, config, compacted):
     directory = config / "projects" / re.sub(r"[^a-zA-Z0-9]", "-", str(project))
     directory.mkdir(parents=True)
+    path = directory / f"{SESSION}.jsonl"
     parent = None
-    with (directory / f"{SESSION}.jsonl").open("w") as file:
-        for i in range(1, 51):
-            # The last answer fills more than the CLI's whole render window.
-            size = 155 if i == 50 else 38
+    count = 10 if compacted else 50
+    with path.open("w") as file:
+        def store(kind, **fields):
+            nonlocal parent
+            row = dict(parentUuid=parent, isSidechain=False, type=kind, uuid=str(uuid.uuid4()),
+                       sessionId=SESSION, cwd=str(project), userType="external",
+                       timestamp=f"2026-01-01T00:{i:02}:00.000Z")
+            row.update(fields)
+            file.write(json.dumps(row, separators=(",", ":")) + "\n")
+            parent = row["uuid"]
+            return parent
+
+        def answer(label, block, stop="end_turn"):
+            return store("assistant", message=dict(role="assistant", type="message", id=f"msg_{label}",
+                         model="claude-sonnet-4-6", stop_reason=stop, content=[block]))
+
+        for i in range(1, count + 1):
+            # Older conversations have no origin stamp on the prompt.
+            stamp = {} if i == 3 else dict(origin={"kind": "human"}, promptSource="typed")
+            store("user", message=dict(role="user", content=f"Question {i:02}"), **stamp)
+            if compacted:
+                # Enough tool traffic to separate a prompt from its answer across lazy loads.
+                for j in range(110 if i == 4 else 60):
+                    if i == 4 and j % 5 == 0:
+                        answer(f"note_{j}", dict(type="text", text=f"Working on {i:02}, step {j:03}"))
+                    uid = f"tool_{i}_{j}"
+                    answer(uid, dict(type="tool_use", name="Read", id=uid,
+                                     input={"file_path": f"/tmp/fixture-{j}"}), "tool_use")
+                    store("user", message=dict(role="user", content=[
+                        dict(type="tool_result", tool_use_id=uid, content="synthetic" * 850)]))
+
+            size = 155 if i == count else (110 if compacted else 38)
             reply = "\n".join(f"Answer {i:02} line {j:03}" for j in range(1, size + 1))
-            for role in ("user", "assistant"):
-                uid = str(uuid.uuid4())
-                row = dict(type=role, uuid=uid, parentUuid=parent, sessionId=SESSION,
-                           cwd=str(project), isSidechain=False, userType="external",
-                           timestamp=f"2026-01-01T00:{i:02}:00.000Z")
-                if role == "user":
-                    row.update(origin={"kind": "human"}, promptSource="typed",
-                               message=dict(role=role, content=f"Question {i:02}"))
-                else:
-                    row.update(message=dict(role=role, type="message", id=f"msg_{i}",
-                                            model="claude-sonnet-4-6", stop_reason="end_turn",
-                                            content=[dict(type="text", text=reply)]))
-                file.write(json.dumps(row) + "\n")
-                parent = uid
+            last = answer(i, dict(type="text", text=reply))
+            if compacted and i % 2 == 0:
+                summary = str(uuid.uuid4())
+                store("system", subtype="compact_boundary", parentUuid=None, logicalParentUuid=last,
+                      content="Conversation compacted", level="info", compactMetadata=dict(
+                          trigger="auto", preTokens=190000, postTokens=2000,
+                          preservedSegment=dict(headUuid=last, tailUuid=last, anchorUuid=summary),
+                          preservedMessages=dict(anchorUuid=summary, uuids=[last], allUuids=[last])))
+                # Claude uses the saved transcript reference to page older turns back into view.
+                text = ("This session is being continued from a previous conversation that ran out of context."
+                        "\n\nSummary: test conversation\n\nIf you need specific details from before compaction "
+                        "(like exact code snippets, error messages, or content you generated), "
+                        f"read the full transcript at: {path}\n\n")
+                store("user", uuid=summary, isCompactSummary=True, isVisibleInTranscriptOnly=True,
+                      message=dict(role="user", content=text))
+        if compacted:
+            for name in ("plugin", "reload-plugins"):
+                store("user", rowSource="local", message=dict(role="user", content=(
+                    f"<command-name>/{name}</command-name>\n<command-message>{name}</command-message>"
+                    "\n<command-args></command-args>")))
+                store("user", rowSource="local", message=dict(role="user", content=(
+                    "<local-command-stdout>Command complete</local-command-stdout>")))
+    return count
 
 
-def run(root):
+def run(root, compacted):
     project = root / "project"
     project.mkdir()
     config = root / "config"
-    transcript(project, config)
+    count = transcript(project, config, compacted)
     key = "sk-ant-offline"
     (config / ".claude.json").write_text(json.dumps(dict(
         hasCompletedOnboarding=True, theme="dark",
@@ -63,12 +101,12 @@ def run(root):
 
     log = root / "debug.log"
 
-    def wait_for(label, timeout=5, startup=False):
+    def wait_for(*label, timeout=5, startup=False):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             screen = tmux("capture-pane", "-p")
             # The transcript can appear before the mod has registered its shortcuts.
-            if label in screen and (not startup or (
+            if all(part in screen for part in label) and (not startup or (
                 log.exists() and "prompt-marks@inline session.start settled" in log.read_text()
             )):
                 return
@@ -77,15 +115,17 @@ def run(root):
 
     cmd = ["claude", "--plugin-dir", str(PLUGIN), "--resume", SESSION,
            "--debug-file", str(log), "--tools", "", "--strict-mcp-config"]
-    tmux("new-session", "-d", "-x", "104", "-y", "26", shlex.join(cmd))
+    width, height = ("122", "67") if compacted else ("104", "26")
+    tmux("new-session", "-d", "-x", width, "-y", height, shlex.join(cmd))
     try:
-        wait_for("Answer 50 line 155", timeout=20, startup=True)
+        wait_for(f"Answer {count:02} line 155", timeout=20, startup=True)
         # Check the answer itself. A sticky prompt at the top can name a different turn.
-        for key, targets in [("M-Up", range(50, 0, -1)), ("M-Down", range(2, 51))]:
+        for key, targets in [("M-Up", range(count, 0, -1)), ("M-Down", range(2, count + 1))]:
             for i in targets:
                 tmux("send-keys", key)
-                wait_for(f"Answer {i:02} line 001")
-        print("Reached all 50 prompts in both directions")
+                first = "Working on 04, step 000" if compacted and i == 4 else f"Answer {i:02} line 001"
+                wait_for(f"Question {i:02}", first)
+        print(f"Reached all {count} prompts in both directions, {compacted=}")
     finally:
         # Let Claude finish writing its session files before removing the directory.
         tmux("send-keys", "/exit", "Enter")
@@ -99,5 +139,6 @@ def run(root):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as tmp:
-        run(Path(tmp).resolve())
+    for compacted in (True, False):
+        with tempfile.TemporaryDirectory() as tmp:
+            run(Path(tmp).resolve(), compacted)
