@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.1](https://github.com/AdamCaviness/prompt-marks/compare/v0.5.0...v0.5.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* restore prompt jumps across long Claude Code transcripts ([#17](https://github.com/AdamCaviness/prompt-marks/issues/17)) ([5558cc5](https://github.com/AdamCaviness/prompt-marks/commit/5558cc544926727f945a6a7f84bed025d6f6ddd5))
+
 ## [0.5.0](https://github.com/AdamCaviness/prompt-marks/compare/v0.4.2...v0.5.0) (2026-10-21)
 
 
