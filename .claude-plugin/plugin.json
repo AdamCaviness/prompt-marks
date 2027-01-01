@@ -1,7 +1,7 @@
 {
   "name": "prompt-marks",
   "displayName": "prompt-marks",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Marks your prompts in the transcript with a colored bar and tinted row, and jumps between them with Option+Up and Option+Down",
   "author": {
     "name": "Adam Caviness"
