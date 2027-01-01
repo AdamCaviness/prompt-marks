@@ -1,7 +1,7 @@
 import type { EngineInterface, Register } from 'claude-code'
 
 import { ACCENTS, blend, resolveAccent } from './color'
-import { createViewport, type EndPress, pressAtEnd, type Visible } from './navigation'
+import { createViewport, type EndPress, KEY_REPEAT_MS, pressAtEnd, type Visible } from './navigation'
 import { commandLine, createOrder } from './order'
 
 const DEFAULT_TINT_STRENGTH = 22
@@ -22,7 +22,9 @@ const COMMAND_ORIGINS: ReadonlySet<string> = new Set([...OWN_ORIGINS, 'engine'])
 const SAVE_DELAY_MS = 100
 // Where the order survives a reload of the mod; `plugin` and `key` are literals for `claude plugin validate`.
 const ORDER_STATE = { plugin: 'prompt-marks', key: 'order' } as const
-// Reaching the oldest drawn prompt makes the engine draw older rows within a few milliseconds; Up waits this long for them.
+// The largest range the session API returns. Only ranged reads include message ids.
+const HISTORY_LIMIT = 4096
+// Older engines only report ids as they render. Give them a moment to render an older batch.
 const OLDER_ROWS_WAIT_MS = 150
 
 let accent = ACCENTS.Purple!
@@ -39,11 +41,20 @@ let pending: Promise<void> = Promise.resolve()
 let lastPressAt = Number.NEGATIVE_INFINITY
 let endPress: EndPress | null = null
 let saveQueued = false
+let historyRead = false
+let fullscreenHintShown = false
+let session = 0
 
 function reset() {
+  session++
   order.reset()
   viewport.reset()
   endPress = null
+  lastPressAt = Number.NEGATIVE_INFINITY
+  pending = Promise.resolve()
+  historyRead = false
+  fullscreenHintShown = false
+  saveQueued = false
 }
 
 function applyTheme(theme: unknown) {
@@ -59,7 +70,9 @@ async function loadTheme($: EngineInterface) {
 function saveOrderSoon($: EngineInterface) {
   if (saveQueued) return
   saveQueued = true
+  const current = session
   $.clock.after(SAVE_DELAY_MS, async () => {
+    if (current !== session) return
     saveQueued = false
     await $.state.set(ORDER_STATE, [...order.ids])
   })
@@ -73,15 +86,29 @@ function track($: EngineInterface, id: string, text: string, onScreen: Visible |
   viewport.report(id, onScreen)
 }
 
-// A target whose row is not drawn (refused by the engine) is forgotten, and the
-// jump picks again, so it ends only when no prompt is left in that direction.
-// At an end nothing moves, and a second press there soon after wraps to the other end.
+// A long reply can fill the render window on its own. The first key press can still
+// address prompts by their stored ids. Read once per session, only if navigation is used.
+async function readHistory($: EngineInterface) {
+  const current = session
+  historyRead = true
+  // Request ordinary rows. This shape also works with declarations predating `last`.
+  const range = { last: HISTORY_LIMIT, as: undefined }
+  const rows = await $.session.messages(range).catch(() => undefined)
+  if (current !== session || !rows || 'deny' in rows) return
+  order.index(rows)
+}
+
 async function jump($: EngineInterface, direction: -1 | 1, at: number, sincePress: number) {
-  let target = viewport.pick(direction)
+  const current = session
+  if (!historyRead) await readHistory($)
+  if (current !== session) return
+  const pick = () => viewport.pick(direction, sincePress < KEY_REPEAT_MS)
+  let target = pick()
   if (target === -1 && direction === -1) {
     const known = order.ids.length
     await $.clock.sleep(OLDER_ROWS_WAIT_MS)
-    if (order.ids.length !== known) target = viewport.pick(direction)
+    if (current !== session) return
+    if (order.ids.length !== known) target = pick()
   }
   if (target !== -1) endPress = null
   else {
@@ -93,14 +120,28 @@ async function jump($: EngineInterface, direction: -1 | 1, at: number, sincePres
     const id = order.ids[target]!
     const since = viewport.mark()
     const result = await $.ui.scroll({ to: { requestId: id }, block: 'start' })
+    if (current !== session) return
+    // A render can identify a notification while the scroll is in flight.
+    if (!order.has(id)) {
+      target = pick()
+      continue
+    }
     if (!result.deny) {
       viewport.landed(id, since)
+      return
+    }
+    // A refused move says nothing about the other prompts. Retry only for a missing row.
+    if (result.deny !== 'nothing drawn under that requestId') {
+      if (!fullscreenHintShown && result.deny === 'transcript not scrollable here') {
+        fullscreenHintShown = true
+        $.ui.log('Run /tui fullscreen to jump between prompts.')
+      }
       return
     }
     order.remove(id)
     saveOrderSoon($)
     viewport.forget(id)
-    target = viewport.pick(direction)
+    target = pick()
   }
 }
 
@@ -108,7 +149,8 @@ const queueJump = ($: EngineInterface, direction: -1 | 1) => {
   const at = Date.now()
   const sincePress = at - lastPressAt
   lastPressAt = at
-  const run = () => jump($, direction, at, sincePress)
+  const current = session
+  const run = () => (current === session ? jump($, direction, at, sincePress) : undefined)
   pending = pending.then(run, run)
   return pending
 }
@@ -116,13 +158,15 @@ const queueJump = ($: EngineInterface, direction: -1 | 1) => {
 export const register: Register = (on, options) => {
   // A change in /config reloads the module, so options are read once here.
   if (options.enabled === false) return
+  const styling = options.styling !== false
+  const navigation = options.navigation !== false
   accent = resolveAccent(options.accent_color, options.custom_color)
   pointer = blend('#ffffff', accent, POINTER_LIGHTNESS)
   if (typeof options.tint_strength === 'number') strength = options.tint_strength
 
   on('session.start', async ($, e, next) => {
     await loadTheme($)
-    order.restore((await $.state.get(ORDER_STATE)).value ?? [])
+    if (navigation) order.restore((await $.state.get(ORDER_STATE)).value ?? [])
     return next(e)
   })
 
@@ -140,9 +184,6 @@ export const register: Register = (on, options) => {
     return next(e)
   }).catch(($, e, next) => (next.called ? undefined : next(e)))
 
-  const styling = options.styling !== false
-  const navigation = options.navigation !== false
-
   // A stored prompt is newer than every prompt drawn so far, and its row is drawn after this runs. A queued one
   // is previewed by rows that are no prompts until it is stored.
   // Each door is matched by a literal, never a pattern: the engine cannot tell that a pattern leaves out the doors an
@@ -153,15 +194,18 @@ export const register: Register = (on, options) => {
 
   if (navigation) {
     on('session.append', { door: 'prompt' }, async ($, e, next) => {
-      if (OWN_ORIGINS.has(e.origin.kind)) order.announce(e.uuid, textOf(e.message))
+      if (!e.agentId && !e.message.isMeta && OWN_ORIGINS.has(e.origin.kind)) {
+        order.announce(e.uuid, textOf(e.message))
+        saveOrderSoon($)
+      }
       return next(e)
     }).catch(($, e, next) => (next.called ? undefined : next(e)))
 
     // A slash command's row is drawn by no hook, so it is learned when stored. Its output is stored the same way.
     on('session.append', { door: 'command' }, async ($, e, next) => {
       const line = COMMAND_ORIGINS.has(e.origin.kind) ? commandLine(textOf(e.message)) : undefined
-      if (line !== undefined) {
-        order.command(e.uuid, line)
+      if (!e.agentId && line !== undefined) {
+        order.announce(e.uuid, line)
         saveOrderSoon($)
       }
       return next(e)
@@ -184,7 +228,13 @@ export const register: Register = (on, options) => {
 
   // Navigation learns the prompts from these rows, so the hook runs when either feature is on.
   if (styling || navigation) on('ui.render', { component: 'UserMessage' }, async ($, e, next) => {
-    if (!OWN_ORIGINS.has(e.props.origin.kind)) return next(e)
+    if (!OWN_ORIGINS.has(e.props.origin.kind)) {
+      if (navigation && order.remove(e.requestId)) {
+        viewport.forget(e.requestId)
+        saveOrderSoon($)
+      }
+      return next(e)
+    }
     if (navigation) track($, e.requestId, e.props.text, e.props.onScreen)
     if (!styling) return next(e)
     const { Box, Text } = $.ui.resolve(e)

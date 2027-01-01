@@ -7,6 +7,7 @@ import { CHUNK_MS, commandLine, createOrder, PREVIEW_LOOKBACK_MS } from '../hook
 const SURFACES = ['terminal', 'desktop'] as const
 const BAND = {
   hasSurvey: false,
+  isCollapsed: false,
   isWorking: false,
   maxRows: 10,
   bodyColumns: 80,
@@ -164,6 +165,33 @@ describe('createViewport', () => {
     expect(viewport.pick(-1)).toBe(2)
   })
 
+  test('a render batch can briefly show an older prompt while the jump target is being measured', () => {
+    const viewport = createViewport(() => ids)
+    viewport.landed('p6', viewport.mark())
+    viewport.report('p2', whole)
+    for (const id of ['p3', 'p4', 'p5', 'p6']) viewport.report(id, null)
+    viewport.report('p6', whole)
+    expect(viewport.pick(-1)).toBe(4)
+    expect(viewport.pick(1)).toBe(-1)
+  })
+
+  test('a confirmed jump displaces older measurements even without an off-screen report for its target', () => {
+    const viewport = createViewport(() => ids)
+    viewport.landed('p6', viewport.mark())
+    viewport.report('p2', whole)
+    viewport.report('p3', null)
+    viewport.report('p6', whole)
+    expect(viewport.pick(-1)).toBe(4)
+  })
+
+  test('repeated presses step from the last jump while the engine is still measuring the row', () => {
+    const viewport = createViewport(() => ids)
+    viewport.landed('p2', viewport.mark())
+    viewport.report('p2', { first: 1, last: 1, of: 2 })
+    expect(viewport.pick(-1, true)).toBe(0)
+    expect(viewport.pick(-1)).toBe(1)
+  })
+
   test('after Enter in the prompt box, Up starts from the newest prompt', () => {
     const viewport = createViewport(() => ids)
     viewport.report('p2', whole)
@@ -195,6 +223,48 @@ describe('createViewport', () => {
 
 describe('createOrder', () => {
   const drawn = (order: ReturnType<typeof createOrder>, at: number, ...ids: string[]) => ids.forEach(id => order.add(id, `text of ${id}`, at))
+
+  test('can jump before the first render and across gaps in a resumed transcript', () => {
+    const order = createOrder()
+    order.index([
+      { role: 'user', uuid: 'p1', text: 'same' },
+      { role: 'assistant', uuid: 'a1', text: 'a long answer' },
+      { role: 'user', uuid: 't1', text: 'tool output', toolResults: [{}] },
+      { role: 'user', uuid: 'c1', text: '<command-name>/context</command-name>' },
+      { role: 'user', uuid: 'out', text: '<local-command-stdout>cost</local-command-stdout>' },
+      { role: 'user', uuid: 'n', text: '<task-notification>done</task-notification>' },
+      { role: 'user', uuid: 'peer', text: '<teammate-message teammate_id="x">hi</teammate-message>' },
+      { role: 'user', uuid: 'p2', text: 'same' },
+      { role: 'user', uuid: 'placeholder-1', text: 'queued' },
+    ])
+    expect(order.ids).toEqual(['p1', 'c1', 'p2'])
+    const viewport = createViewport(() => order.ids)
+    expect(viewport.pick(-1)).toBe(2)
+    drawn(order, 10, 'p2')
+    drawn(order, 500, 'p1')
+    viewport.report('p2', { first: 0, last: 1, of: 2 })
+    expect(viewport.pick(-1)).toBe(1)
+    expect(order.ids).toEqual(['p1', 'c1', 'p2'])
+  })
+
+  test('merges a bounded read with older and newer prompts without reviving discarded rows', () => {
+    const order = createOrder()
+    drawn(order, 0, 'older', 'p2', 'p4')
+    order.remove('gone')
+    order.announce('live', 'queued while reading')
+    order.index(['p1', 'p2', 'gone', 'p3', 'p4'].map(uuid => ({ role: 'user', uuid, text: 'hello' })))
+    expect(order.ids).toEqual(['older', 'p1', 'p2', 'p3', 'p4', 'live'])
+    order.index([{ role: 'user', text: 'an older CLI omits IDs' }])
+    expect(order.ids).toEqual(['older', 'p1', 'p2', 'p3', 'p4', 'live'])
+  })
+
+  test('a newly stored prompt is reachable even when no row is drawn', () => {
+    const order = createOrder()
+    order.queue('again', 0)
+    order.announce('p1', 'again')
+    order.announce('p2', 'again')
+    expect(order.ids).toEqual(['p1', 'p2'])
+  })
 
   test('keeps the transcript order of the first chunk drawn', () => {
     const order = createOrder()
@@ -230,7 +300,7 @@ describe('createOrder', () => {
   test('puts a slash command at the end when stored, and keeps it there as older chunks are drawn', () => {
     const order = createOrder()
     drawn(order, 0, 'p2', 'p3')
-    order.command('c1', '/doctor check')
+    order.announce('c1', '/doctor check')
     drawn(order, 1000, 'p1')
     drawn(order, 2000, 'c1')
     expect(order.ids).toEqual(['p1', 'p2', 'p3', 'c1'])
@@ -239,7 +309,7 @@ describe('createOrder', () => {
   test('a stored slash command stops marking rows with its text as previews', () => {
     const order = createOrder()
     order.queue('/doctor check', 0)
-    order.command('c1', '/doctor   check')
+    order.announce('c1', '/doctor   check')
     order.add('p1', '/doctor check', 1000)
     expect(order.has('p1')).toBe(true)
   })
@@ -254,6 +324,7 @@ describe('createOrder', () => {
     const order = createOrder()
     drawn(order, 0, 'p1', 'p2', 'p3')
     order.remove('p2')
+    order.restore(['p1', 'p2', 'p3'])
     drawn(order, 1000, 'p2')
     expect(order.ids).toEqual(['p1', 'p3'])
   })
