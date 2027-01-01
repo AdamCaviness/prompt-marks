@@ -1,11 +1,5 @@
-// The prompts of the transcript in transcript order, learned from the order their rows are first drawn.
-//
-// The transcript draws its newest rows first, and later draws older chunks as the viewport nears the top.
-// A chunk arrives in one burst, in transcript order, and is older than every prompt already known. A prompt
-// the person just sent is announced by `session.append` before its row is drawn, and is newer than all.
-//
-// A slash command the person runs is stored by `session.append` too, but its row is drawn by no hook, so it goes at the
-// end when stored. Commands stored before the session was resumed are never announced, so they are not in the order.
+// The session supplies the order on resume. New prompts and commands arrive through session.append.
+// Render batches fill in older prompts beyond the session read and support engines without message ids.
 //
 // A prompt typed while the engine works is drawn as a preview row, under an id that changes whenever the queue
 // does, until it is stored. `session.append` announces the queued text just after the first preview is drawn, so a
@@ -22,6 +16,12 @@ export const isPlaceholder = (id: string): boolean => id.startsWith(PLACEHOLDER_
 // Rows first drawn within this many milliseconds of the previous one belong to the same chunk.
 export const CHUNK_MS = 50
 
+// Older engines return the text and role without a uuid.
+type HistoryRow = { role: string; text: string; uuid?: string; toolResults?: readonly unknown[] }
+
+// History has no origin field. Ignore non-prompt user messages, including the output of a command.
+const GENERATED = /^\s*<(?:local-command-(?:stdout|stderr|caveat)|task-notification|teammate-message|system-reminder)(?:\s|>)/
+
 export type PromptOrder = {
   /** Prompt message ids, oldest first. */
   readonly ids: readonly string[]
@@ -30,18 +30,18 @@ export type PromptOrder = {
    * Returns the ids it takes back out of the order, for rows drawn just before the note.
    */
   queue(text: string, now: number): string[]
-  /** Marks `id`, a prompt just stored with `text`, so its first draw goes at the end. */
+  /** Fills in undrawn prompts in the order the session stored them. */
+  index(rows: readonly HistoryRow[]): void
+  /** Appends a stored prompt or slash command even if its row is outside the render window. */
   announce(id: string, text: string): void
-  /** Puts `id`, a slash command just stored as `line`, at the end: no hook draws its row. */
-  command(id: string, line: string): void
   /** Records a drawn row; a known, placeholder, preview or removed id changes nothing. */
   add(id: string, text: string, now: number): void
   /** Whether `id` is a prompt in the order. */
   has(id: string): boolean
   /** Takes the order saved before a reload; prompts drawn since go after it. */
   restore(saved: readonly string[]): void
-  /** Forgets `id` for good, for a prompt that turned out not to be drawn. */
-  remove(id: string): void
+  /** Excludes a non-prompt or missing row and reports whether the order changed. */
+  remove(id: string): boolean
   reset(): void
 }
 
@@ -63,7 +63,6 @@ export function createOrder(): PromptOrder {
   let ids: string[] = []
   const queued: string[] = []
   let recent: { id: string; text: string; at: number }[] = []
-  const announced = new Set<string>()
   const removed = new Set<string>()
   let chunkAt = 0
   let lastAt = Number.NEGATIVE_INFINITY
@@ -82,25 +81,31 @@ export function createOrder(): PromptOrder {
       recent = recent.filter(row => !previews.includes(row.id))
       return previews
     },
+    index(rows) {
+      const known = new Set(ids)
+      const history = new Set<string>()
+      for (const { role, uuid, text, toolResults } of rows) {
+        if (role !== 'user' || !uuid || isPlaceholder(uuid) || removed.has(uuid)) continue
+        if (!known.has(uuid) && (toolResults?.length || !text.trim() || GENERATED.test(text))) continue
+        history.add(uuid)
+      }
+      if (!history.size) return
+
+      // Preserve older rows outside the read and any messages appended while it was in flight.
+      const first = Math.max(0, ids.findIndex(id => history.has(id)))
+      ids = [...ids.slice(0, first), ...history, ...ids.slice(first).filter(id => !history.has(id))]
+      recent = recent.filter(row => !history.has(row.id))
+    },
     announce(id, text) {
-      announced.add(id)
       const waiting = queued.indexOf(normalize(text))
       if (waiting !== -1) queued.splice(waiting, 1)
-    },
-    command(id, line) {
-      const waiting = queued.indexOf(normalize(line))
-      if (waiting !== -1) queued.splice(waiting, 1)
-      if (!removed.has(id) && !ids.includes(id)) ids.push(id)
+      if (!isPlaceholder(id) && !removed.has(id) && !ids.includes(id)) ids.push(id)
     },
     has(id) {
       return ids.includes(id)
     },
     add(id, text, now) {
       if (isPlaceholder(id) || removed.has(id) || ids.includes(id)) return
-      if (announced.delete(id)) {
-        ids.push(id)
-        return
-      }
       if (queued.includes(normalize(text))) {
         removed.add(id)
         return
@@ -111,16 +116,18 @@ export function createOrder(): PromptOrder {
       recent = [...recent.filter(row => now - row.at <= PREVIEW_LOOKBACK_MS), { id, text: normalize(text), at: now }]
     },
     restore(saved) {
-      const known = new Set(saved)
-      ids = [...saved, ...ids.filter(id => !known.has(id))]
+      const known = new Set(saved.filter(id => !removed.has(id)))
+      ids = [...known, ...ids.filter(id => !known.has(id))]
     },
     remove(id) {
       removed.add(id)
-      ids = ids.filter(known => known !== id)
+      const index = ids.indexOf(id)
+      if (index === -1) return false
+      ids.splice(index, 1)
+      return true
     },
     reset() {
       ids = []
-      announced.clear()
       removed.clear()
       queued.length = 0
       recent = []

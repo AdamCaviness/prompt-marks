@@ -12,20 +12,29 @@ permissions:
 jobs:
   mod:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        claude: ['2.1.288', '2.1.358']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
       - name: Install pinned Claude test runtime
-        run: npm install --global @anthropic-ai/claude-code@2.1.288
+        run: npm install --global @anthropic-ai/claude-code@${{ matrix.claude }}
       - name: Validate the plugin and mod
         run: claude plugin validate --strict .
       - name: Run mod tests
         run: claude plugin test .
-      # Loading the mod once writes .claude-plugin/types, which tsconfig.json
-      # extends. /cost answers locally, so this makes no model call.
+      # Both paths load the mod and write the runtime declarations for tsc.
+      # The older engine only exposes ids for rows it has drawn.
+      - name: Exercise fullscreen navigation with a local transcript
+        if: matrix.claude == '2.1.358'
+        run: |
+          command -v tmux || sudo apt-get install -y tmux
+          python3 tests/jump.py
       - name: Write runtime type declarations
+        if: matrix.claude == '2.1.288'
         run: CLAUDE_CONFIG_DIR="$(mktemp -d)" claude -p /cost --plugin-dir . --setting-sources '' --no-session-persistence
       - name: Check module types
         run: npx --yes --package typescript@5.9.3 tsc -p .

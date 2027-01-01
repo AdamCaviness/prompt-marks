@@ -68,7 +68,7 @@ export type Viewport = {
   /** Records where the engine reports prompt `id`: `null` off screen, `undefined` where the surface does not say. */
   report(id: string, onScreen: Visible | null | undefined): void
   /** Index of the prompt a jump in `direction` reveals, or -1 when there is none. */
-  pick(direction: -1 | 1): number
+  pick(direction: -1 | 1, repeating?: boolean): number
   /** A point in the reports, taken before a jump scrolls. */
   mark(): number
   /** The jump begun at `since` revealed `id` at the top: reports made before it may be of rows it moved off screen. */
@@ -96,10 +96,12 @@ export function createViewport(prompts: () => readonly string[]): Viewport {
         return
       }
       shown.set(id, { at: onScreen, seq })
-      // A prompt cut off at the top of the viewport has nothing older on screen; one cut off at the bottom, nothing newer.
+      // A newly measured batch can briefly report an older row on screen.
+      // Once the target of a start-aligned jump appears, it supersedes those
+      // reports. A manual scroll can still bring older rows into view afterward.
       const ids = prompts()
       const index = ids.indexOf(id)
-      const cutTop = onScreen.first > 0
+      const cutTop = onScreen.first > 0 || id === cursorId
       const cutBottom = onScreen.last < onScreen.of - 1
       if (!cutTop && !cutBottom) return
       for (const other of [...shown.keys()]) {
@@ -107,10 +109,16 @@ export function createViewport(prompts: () => readonly string[]): Viewport {
         if ((cutTop && at < index) || (cutBottom && at > index)) shown.delete(other)
       }
     },
-    pick(direction) {
+    pick(direction, repeating = false) {
       const ids = prompts()
-      const visible = new Map([...shown].map(([id, entry]) => [id, entry.at]))
-      return pickTarget(ids, visible, cursorId === null ? -1 : ids.indexOf(cursorId), direction)
+      const cursor = cursorId === null ? -1 : ids.indexOf(cursorId)
+      // Key repeat can outrun layout. The last successful jump is the stable
+      // starting point until the engine has measured the newly mounted rows.
+      const visible = new Map<string, Visible>()
+      if (!repeating || cursor === -1) {
+        for (const [id, entry] of shown) visible.set(id, entry.at)
+      }
+      return pickTarget(ids, visible, cursor, direction)
     },
     mark() {
       return seq
