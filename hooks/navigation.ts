@@ -68,7 +68,7 @@ export type Viewport = {
   /** Records where the engine reports prompt `id`: `null` off screen, `undefined` where the surface does not say. */
   report(id: string, onScreen: Visible | null | undefined): void
   /** Index of the prompt a jump in `direction` reveals, or -1 when there is none. */
-  pick(direction: -1 | 1, repeating?: boolean): number
+  pick(direction: -1 | 1, repeating?: boolean, atBottom?: boolean): number
   /** A point in the reports, taken before a jump scrolls. */
   mark(): number
   /** The jump begun at `since` revealed `id` at the top: reports made before it may be of rows it moved off screen. */
@@ -83,7 +83,7 @@ export type Viewport = {
 // Where a jump's prompt sits once revealed: its first row at the top of the viewport.
 const AT_TOP: Visible = { first: 0, last: 0, of: 1 }
 
-export function createViewport(prompts: () => readonly string[]): Viewport {
+export function createViewport(prompts: () => readonly string[], newestPrompt?: () => number): Viewport {
   let shown = new Map<string, { at: Visible; seq: number }>()
   let seq = 0
   let cursorId: string | null = null
@@ -109,7 +109,7 @@ export function createViewport(prompts: () => readonly string[]): Viewport {
         if ((cutTop && at < index) || (cutBottom && at > index)) shown.delete(other)
       }
     },
-    pick(direction, repeating = false) {
+    pick(direction, repeating = false, atBottom = false) {
       const ids = prompts()
       const cursor = cursorId === null ? -1 : ids.indexOf(cursorId)
       // Key repeat can outrun layout. The last successful jump is the stable
@@ -117,6 +117,12 @@ export function createViewport(prompts: () => readonly string[]): Viewport {
       const visible = new Map<string, Visible>()
       if (!repeating || cursor === -1) {
         for (const [id, entry] of shown) visible.set(id, entry.at)
+      }
+      // When the whole conversation fits, there is no older offscreen prompt.
+      // Start at the newest one and let the cursor step through the visible rows.
+      const fits = atBottom && ids.length > 0 && visible.get(ids[0]!)?.first === 0
+      if (direction === -1 && cursor === -1 && newestPrompt && (fits || !ids.some(id => visible.has(id)))) {
+        return newestPrompt()
       }
       return pickTarget(ids, visible, cursor, direction)
     },

@@ -4,7 +4,7 @@
     "name": "Adam Caviness"
   },
   "metadata": {
-    "description": "Prompt Marks, a Claude Code mod that marks your prompts and jumps between them"
+    "description": "prompt-marks, a Claude Code mod that marks your prompts and jumps between them"
   },
   "plugins": [
     {
