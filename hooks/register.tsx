@@ -3,7 +3,7 @@ import type { EngineInterface, Register } from 'claude-code'
 import { ACCENTS, blend, resolveAccent } from './color'
 import { type History, readTranscript } from './history'
 import { createViewport, type EndPress, KEY_REPEAT_MS, pressAtEnd, type Visible } from './navigation'
-import { commandLine, createOrder, isSummary } from './order'
+import { commandLine, createOrder } from './order'
 
 const DEFAULT_TINT_STRENGTH = 22
 // Assumed terminal backgrounds for the theme family; the tint is mixed over these.
@@ -36,7 +36,7 @@ let pointer = blend('#ffffff', accent, POINTER_LIGHTNESS)
 // Prompt message ids in transcript order, and where they sit relative to the viewport.
 const order = createOrder()
 const viewport = createViewport(() => order.ids, order.newestPrompt)
-let older: History = new Map()
+let saved: History = new Map()
 let scrolledBack: boolean | undefined
 // Jumps run one at a time, so a second key press sees where the first one left the viewport.
 let pending: Promise<void> = Promise.resolve()
@@ -52,7 +52,7 @@ function reset() {
   session++
   order.reset()
   viewport.reset()
-  older.clear()
+  saved.clear()
   scrolledBack = undefined
   endPress = null
   lastPressAt = Number.NEGATIVE_INFINITY
@@ -91,7 +91,7 @@ function track($: EngineInterface, id: string, text: string, onScreen: Visible |
   viewport.report(id, onScreen)
 }
 
-async function olderHistory($: EngineInterface): Promise<History> {
+async function savedHistory($: EngineInterface, commands: ReadonlySet<string>): Promise<History> {
   // Use only the engine's path for this session. Never follow paths in a message.
   type WithInfo = typeof $.session & { info: () => Promise<{ transcriptPath: string }> }
   const { transcriptPath: path } = await ($.session as WithInfo).info()
@@ -101,7 +101,7 @@ async function olderHistory($: EngineInterface): Promise<History> {
     const range = { as: 'text' as const, offset, length }
     const data = await $.fs.read(path, range)
     return typeof data === 'string' ? data : ''
-  })
+  }, { commands })
 }
 
 // A long reply can fill the render window on its own. The first key press can still
@@ -113,12 +113,17 @@ async function readHistory($: EngineInterface) {
   const range = { last: HISTORY_LIMIT, as: undefined }
   const rows = await $.session.messages(range).catch(() => undefined)
   if (current !== session || !rows || 'deny' in rows) return
-  if (rows.length === HISTORY_LIMIT || rows.some(row => row.role === 'user' && isSummary(row.text))) {
-    const history = await olderHistory($).catch(() => undefined)
-    if (current !== session) return
-    if (history) older = history
+  // session.messages omits queued deliveries even before any compaction.
+  const commands = new Set<string>()
+  for (const row of rows) {
+    if (row.role === 'user' && 'uuid' in row && typeof row.uuid === 'string' && row.text.trimStart().startsWith('<command-name>')) {
+      commands.add(row.uuid)
+    }
   }
-  order.index(rows, older.keys())
+  const history = await savedHistory($, commands).catch(() => undefined)
+  if (current !== session) return
+  if (history) saved = history
+  order.index(rows, saved.keys())
 }
 
 const MISSING = 'nothing drawn under that requestId'
@@ -131,7 +136,7 @@ const PAGE_TIMEOUT_MS = 2500
 async function reveal($: EngineInterface, id: string, current: number) {
   const scroll = (requestId: string) => $.ui.scroll({ to: { requestId }, block: 'start' })
   let result = await scroll(id)
-  const anchors = older.get(id)
+  const anchors = saved.get(id)
   if (!anchors?.length) return result
 
   const deadline = Date.now() + PAGE_TIMEOUT_MS
@@ -211,7 +216,7 @@ async function jump($: EngineInterface, direction: -1 | 1, at: number, sincePres
       }
       return
     }
-    if (older.has(id)) {
+    if (saved.has(id)) {
       position($, 'Claude could not load this prompt. Scroll up to load more history.')
       return
     }
@@ -270,6 +275,16 @@ export const register: Register = (on, options) => {
     message.content.flatMap(block => (block.type === 'text' && block.text !== undefined ? [block.text] : [])).join('')
 
   if (navigation) {
+    // Claude wraps a delivered prompt in a system reminder. The event carries
+    // its stable row ID and author, so there is no need to parse the wrapper.
+    on('session.append', { door: 'delivery' }, async ($, e, next) => {
+      if (!e.agentId && e.message.name === 'queued_command' && !e.message.isMeta && OWN_ORIGINS.has(e.origin.kind)) {
+        order.announce(e.uuid)
+        saveOrderSoon($)
+      }
+      return next(e)
+    }).catch(($, e, next) => (next.called ? undefined : next(e)))
+
     on('session.append', { door: 'prompt' }, async ($, e, next) => {
       if (!e.agentId && !e.message.isMeta && OWN_ORIGINS.has(e.origin.kind)) {
         order.announce(e.uuid, textOf(e.message))

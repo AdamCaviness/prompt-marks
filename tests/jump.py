@@ -38,7 +38,19 @@ def transcript(project, config, compacted):
         for i in range(1, count + 1):
             # Older conversations have no origin stamp on the prompt.
             stamp = {} if i == 3 else dict(origin={"kind": "human"}, promptSource="typed")
-            store("user", message=dict(role="user", content=f"Question {i:02}"), **stamp)
+            question = f"Question {i:02}"
+            if i in (2, 5, 6, 9):
+                # A message sent during a turn is a delivery, absent from session.messages.
+                # Claude scrolls to the attachment UUID. Both other IDs are different.
+                prompt = [dict(type="text", text=question)] if i == 6 else question
+                store("attachment", attachment=dict(type="queued_command", origin={"kind": "human"},
+                      prompt=prompt, commandMode="prompt", humanTurn=True,
+                      source_uuid=str(uuid.uuid4()), delivery_id=str(uuid.uuid4())))
+            else:
+                store("user", message=dict(role="user", content=question), **stamp)
+            if i == 5:
+                # Two inputs can arrive together, without a response between them.
+                continue
             if compacted:
                 # Enough tool traffic to separate a prompt from its answer across lazy loads.
                 for j in range(110 if i == 4 else 60):
@@ -101,17 +113,19 @@ def run(root, compacted):
 
     log = root / "debug.log"
 
-    def wait_for(*label, timeout=5, startup=False):
+    def wait_for(*label, timeout=5, startup=False, prompt=None):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             screen = tmux("capture-pane", "-p")
             # The transcript can appear before the mod has registered its shortcuts.
-            if all(part in screen for part in label) and (not startup or (
+            # A sticky header on the first line may still show a previous prompt.
+            top = re.search(r"Question \d+", "\n".join(screen.splitlines()[1:5]))
+            if (prompt is None or top and top[0] == prompt) and all(part in screen for part in label) and (not startup or (
                 log.exists() and "prompt-marks@inline session.start settled" in log.read_text()
             )):
                 return
             time.sleep(0.05)
-        raise AssertionError(f"Expected {label!r} on screen\n{screen}")
+        raise AssertionError(f"Expected {prompt!r} at top and {label!r} on screen\n{screen}")
 
     cmd = ["claude", "--plugin-dir", str(PLUGIN), "--resume", SESSION,
            "--debug-file", str(log), "--tools", "", "--strict-mcp-config"]
@@ -119,12 +133,12 @@ def run(root, compacted):
     tmux("new-session", "-d", "-x", width, "-y", height, shlex.join(cmd))
     try:
         wait_for(f"Answer {count:02} line 155", timeout=20, startup=True)
-        # Check the answer itself. A sticky prompt at the top can name a different turn.
+        # Require the actual prompt and the beginning of its turn on every press.
         for key, targets in [("M-Up", range(count, 0, -1)), ("M-Down", range(2, count + 1))]:
             for i in targets:
                 tmux("send-keys", key)
                 first = "Working on 04, step 000" if compacted and i == 4 else f"Answer {i:02} line 001"
-                wait_for(f"Question {i:02}", first)
+                wait_for("Question 06" if i == 5 else first, prompt=f"Question {i:02}")
         print(f"Reached all {count} prompts in both directions, {compacted=}")
     finally:
         # Let Claude finish writing its session files before removing the directory.

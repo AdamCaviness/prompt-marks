@@ -55,9 +55,9 @@ You can assign other keys to the same [Claude Code actions](https://code.claude.
 
 ## How jumping finds prompts
 
-Use the shortcuts in a live conversation or reopen a saved one with `/resume`. Jumps stay within the conversation you have open. On your first jump, prompt-marks asks Claude Code for up to 4,096 recent messages. It adds new prompts as Claude stores them, skipping queue previews, tool results, command output, summaries and notifications.
+Use the shortcuts in a live conversation or reopen a saved one with `/resume`. Jumps stay within the conversation you have open. If you send a prompt while Claude is working, it becomes a jump target as soon as Claude delivers it. Temporary queue previews, tool results, command output, summaries and notifications are skipped.
 
-After compaction, the list Claude gives plugins can start much later than the history you can scroll through. When the list contains a compaction summary or reaches its limit, prompt-marks also indexes the open session's local transcript. If Claude hasn't loaded a prompt yet, the mod scrolls through its replies and tool calls until the original prompt is reachable.
+Claude Code's message list can omit prompts sent during a turn and older messages from before compaction. On your first jump, prompt-marks combines up to 4,096 recent messages with the open session's local transcript to recover the order you sent them in. If Claude hasn't loaded a prompt yet, the mod scrolls through its replies and tool calls until the original prompt is reachable.
 
 If the file is unavailable or the engine lacks message IDs, the mod can learn more prompts as you scroll. It can only jump to rows Claude can display. Older prompts without author information keep Claude's default appearance.
 
@@ -69,7 +69,7 @@ With prompts on screen, jumps start from the topmost one. When all prompts fit, 
 
 ## What it hooks
 
-prompt-marks runs no programs, writes no files and sends nothing off your machine. When you use navigation, it reads `$.session.messages`. For compacted or truncated history it reads up to the last 64 MiB of the current transcript using the path Claude supplies through `$.session.info()`. It skips individual records over 2 MiB. It never follows paths in message text or scans other sessions.
+prompt-marks runs no programs, writes no files and sends nothing off your machine. On the first jump in each session it reads `$.session.messages` and up to the last 64 MiB of the current transcript using the path Claude supplies through `$.session.info()`. It skips individual records over 2 MiB. It never follows paths in message text or scans other sessions.
 
 The history index keeps prompt, reply and tool call IDs in memory. Only prompt IDs are saved in Claude's session state across plugin reloads. The mod resets on session end, `/clear` or `/resume`. It never changes a setting or a permission decision.
 
@@ -78,7 +78,7 @@ The history index keeps prompt, reply and tool call IDs in memory. Only prompt I
 | `session.start` | A session starts, or the mod reloads | Reads your `theme` setting to pick the dark or light tint, and restores the prompt order saved in session memory. |
 | `session.end` | The session ends, including on `/clear` and resume | Forgets the prompts it was tracking for navigation, then passes the event on unchanged. |
 | `config.set` (key `theme` only) | You change the theme | Reads the new theme to recompute the tint and redraws, then passes the change on unchanged. It never blocks or alters the setting. |
-| `session.append` (doors `prompt`, `command` and `queue` only) | A prompt or slash command is stored, or queued behind a running turn | Notes which prompt or command is newest and which rows only preview a queued prompt, then passes the row on unchanged. |
+| `session.append` (doors `prompt`, `command`, `queue` and `delivery`) | Claude queues or stores an input | Records the stored prompt or command ID, ignores temporary previews and passes the row on unchanged. |
 | `prompt.submit` | You press Enter in the prompt box | Notes that the transcript scrolled to its end, then passes the prompt on unchanged. It never blocks or alters a prompt. |
 | `ui.render` (`UserMessage`) | A prompt row is drawn | Draws your own typed prompts with the accent bar and tint, and records where they are for navigation. Notifications and agent messages keep the default row. |
 | `ui.render` (`AbovePrompt`) | The area above the prompt is drawn | Adds two hidden buttons bound to the navigation keys and detects a return to the bottom. If the transcript cannot scroll, the first attempted jump shows a fullscreen hint. |

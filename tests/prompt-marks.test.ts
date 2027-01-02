@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'claude-code/testing'
+import { describe, expect, mock, test } from 'claude-code/testing'
 
 import { blend, resolveAccent } from '../hooks/color'
 import { readTranscript } from '../hooks/history'
@@ -238,7 +238,51 @@ describe('createViewport', () => {
   })
 })
 
-describe('compacted history', () => {
+// Only newer test runtimes implement session.append beneath the plugin.
+if ('session' in mock) test('live deliveries record the human prompt IDs before the next render', async ($, on) => {
+  const clock = mock.clock(on)
+  let saved: unknown
+  on('state.set', { plugin: 'prompt-marks', key: 'order' }, ($, e, next) => {
+    saved = e.value
+    return next(e)
+  })
+  for (const kind of ['composer', 'engine', 'bridge'] as const) {
+    await $.session.append({
+      door: 'delivery', origin: { kind }, uuid: kind,
+      message: { type: 'attachment', name: 'queued_command', content: [{ type: 'text', text: '<system-reminder>queued</system-reminder>' }] },
+    })
+  }
+  await clock.advance(150)
+  expect(saved).toEqual(['composer', 'bridge'])
+})
+
+describe('saved history', () => {
+  test('uses the row ID of delivered human inputs, including adjacent and image prompts', async () => {
+    const delivered = (uuid: string, kind: string, fields = {}) => ({
+      type: 'attachment', uuid, attachment: {
+        type: 'queued_command', origin: { kind }, commandMode: 'prompt', source_uuid: 'preview-' + uuid,
+        delivery_id: 'delivery-' + uuid, prompt: 'same input', ...fields,
+      },
+    })
+    const text = [
+      { type: 'user', uuid: 'first', message: { content: 'start' } },
+      { type: 'queue-operation', uuid: 'preview', operation: 'enqueue', content: 'same input' },
+      delivered('task', 'task-notification'),
+      delivered('machine', 'peer', { isMeta: true }),
+      delivered('meta', 'human', { isMeta: true }),
+      delivered('command', 'human', { commandMode: 'task-notification' }),
+      delivered('queued', 'human'),
+      delivered('again', 'human'),
+      delivered('image', 'human', { prompt: [{ type: 'image' }, { type: 'text', text: 'look' }] }),
+      { type: 'assistant', uuid: 'reply', message: { content: [{ type: 'text', text: 'OK' }] } },
+      delivered('remote', 'bridge'),
+      { ...delivered('agent', 'human'), isSidechain: true },
+    ].map(row => JSON.stringify(row)).join('\n')
+    const history = await readTranscript(text.length, async (start, size) => text.slice(start, start + size), { chunk: 49 })
+    expect([...history.keys()]).toEqual(['first', 'queued', 'again', 'image', 'remote'])
+    expect(history.get('image')).toEqual(['reply'])
+  })
+
   test('retains only prompt IDs and scroll targets across split and partial records', async () => {
     const user = (uuid: string) => ({ type: 'user', uuid, message: { content: 'hi' } })
     const text = [
@@ -252,7 +296,7 @@ describe('compacted history', () => {
       { type: 'assistant', uuid: 'a2', message: { content: [{ type: 'text', text: 'answer' }] } },
       { ...user('new'), promptSource: 'typed', origin: { kind: 'human' } },
     ].map(row => JSON.stringify(row)).join('\n') + '\n{"type":'
-    const history = await readTranscript(text.length, async (start, size) => text.slice(start, start + size), 37)
+    const history = await readTranscript(text.length, async (start, size) => text.slice(start, start + size), { chunk: 37 })
     expect([...history.keys()]).toEqual(['old', 'new'])
     expect(history.get('old')).toEqual(['read', 'a2'])
   })
@@ -274,6 +318,21 @@ describe('createOrder', () => {
     expect(order.newestPrompt()).toBe(2)
   })
 
+  test('preserves a slash command between two queued prompts on resume', async () => {
+    const command = { role: 'user', uuid: 'cmd', text: '<command-name>/plugin</command-name>' }
+    const attachment = { type: 'queued_command', commandMode: 'prompt', origin: { kind: 'human' } }
+    const lines = [
+      { type: 'attachment', uuid: 'before', attachment },
+      { type: 'user', uuid: 'cmd', rowSource: 'local', message: { content: command.text } },
+      { type: 'user', uuid: 'output', rowSource: 'local', message: { content: '<local-command-stdout>done' } },
+      { type: 'attachment', uuid: 'after', attachment },
+    ].map(row => JSON.stringify(row)).join('\n')
+    const history = await readTranscript(lines.length, async () => lines, { commands: new Set(['cmd']) })
+    const order = createOrder()
+    order.index([command], history.keys())
+    expect(order.ids).toEqual(['before', 'cmd', 'after'])
+  })
+
   test('puts the older transcript before the current slice without moving commands', () => {
     const order = createOrder()
     const command = { role: 'user', uuid: 'cmd', text: '<command-name>/plugin</command-name>' }
@@ -286,6 +345,27 @@ describe('createOrder', () => {
       { role: 'user', uuid: 'latest', text: 'latest' },
     ], ['previous', 'first', 'latest'])
     expect(order.ids).toEqual(['previous', 'first', 'cmd', 'latest'])
+  })
+
+  test('weaves deliveries into a resumed session even after rendering them out of order', () => {
+    const order = createOrder()
+    drawn(order, 0, 'q3', 'q4', 'last')
+    order.index(['first', 'middle', 'last'].map(uuid => ({ role: 'user', uuid, text: 'hi' })),
+      ['earlier', 'first', 'q1', 'q2', 'middle', 'q3', 'q4', 'last', 'q5'])
+    expect(order.ids).toEqual(['earlier', 'first', 'q1', 'q2', 'middle', 'q3', 'q4', 'last', 'q5'])
+  })
+
+  test('a delivery wins over queue preview bookkeeping, including a repeated prompt', () => {
+    const order = createOrder()
+    order.announce('first', 'start')
+    order.queue('hi', 100)
+    order.add('preview', 'hi', 110)
+    order.announce('delivered')
+    order.queue('hi', 125)
+    order.add('delivered', 'hi', 130)
+    order.announce('second')
+    order.add('second', 'hi', 150)
+    expect(order.ids).toEqual(['first', 'delivered', 'second'])
   })
 
   test('can jump before the first render and across gaps in a resumed transcript', () => {
