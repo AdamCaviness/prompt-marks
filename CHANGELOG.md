@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.3](https://github.com/AdamCaviness/prompt-marks/compare/v0.5.2...v0.5.3) (2027-01-02)
+
+
+### Bug Fixes
+
+* visit queued prompts in order in live and resumed sessions ([#21](https://github.com/AdamCaviness/prompt-marks/issues/21)) ([00a6f06](https://github.com/AdamCaviness/prompt-marks/commit/00a6f06dffab5d2d4ee58642ca55e12265eae711))
+
 ## [0.5.2](https://github.com/AdamCaviness/prompt-marks/compare/v0.5.1...v0.5.2) (2027-01-01)
 
 
